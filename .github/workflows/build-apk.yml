@@ -1,0 +1,120 @@
+name: Build y firma APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  QT_VERSION: "6.9.3"
+  NDK_VERSION: "27.2.12479018"
+  BUILD_TOOLS: "35.0.0"
+  PLATFORM: "android-35"
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar archivos necesarios
+        run: |
+          missing=0
+          for f in assets/images/burbuja.png; do
+            if [ ! -f "$f" ]; then echo "::error::Falta $f (la carpeta assets/ no esta en el repo)"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar Qt (escritorio + Android arm64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: linux
+          target: android
+          arch: android_arm64_v8a
+          modules: qtmultimedia
+          cache: true
+
+      - name: Instalar SDK/NDK de Android
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;${PLATFORM}" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}"
+
+      - name: Configurar y compilar
+        run: |
+          QT_HOST_PATH="$(dirname "$QT_ROOT_DIR")/gcc_64"
+          [ -d "$QT_HOST_PATH" ] || QT_HOST_PATH="$(dirname "$QT_ROOT_DIR")/linux_gcc_64"
+          echo "Qt android: $QT_ROOT_DIR"
+          echo "Qt host:    $QT_HOST_PATH"
+          "$QT_ROOT_DIR/bin/qt-cmake" -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQT_HOST_PATH="$QT_HOST_PATH" \
+            -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
+            -DANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}"
+          cmake --build build --target apk
+
+      - name: Localizar APK sin firmar
+        id: find
+        run: |
+          APK="$(find build -name '*-unsigned.apk' | head -n1)"
+          [ -n "$APK" ] || { echo "::error::No se encontro el APK"; find build -name '*.apk'; exit 1; }
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Preparar keystore
+        id: ks
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            {
+              echo "file=$RUNNER_TEMP/release.keystore"
+              echo "alias=$KEY_ALIAS"
+              echo "kind=release"
+            } >> "$GITHUB_OUTPUT"
+            echo "::add-mask::$KEYSTORE_PASS"
+            echo "::add-mask::${KEY_PASS:-$KEYSTORE_PASS}"
+          else
+            echo "::warning::No hay secrets de firma: se firma con una clave de PRUEBA (debug). No sirve para publicar ni para actualizar una version firmada con tu clave."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/debug.keystore" -storepass android -keypass android \
+              -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            {
+              echo "file=$RUNNER_TEMP/debug.keystore"
+              echo "alias=debug"
+              echo "kind=debug"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Alinear y firmar
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          BT="$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}"
+          mkdir -p dist
+          "$BT/zipalign" -f -P 16 4 "${{ steps.find.outputs.apk }}" dist/aligned.apk
+          if [ "${{ steps.ks.outputs.kind }}" = "release" ]; then
+            SP="$KEYSTORE_PASS"; KP="${KEY_PASS:-$KEYSTORE_PASS}"
+          else
+            SP=android; KP=android
+          fi
+          "$BT/apksigner" sign \
+            --ks "${{ steps.ks.outputs.file }}" --ks-key-alias "${{ steps.ks.outputs.alias }}" \
+            --ks-pass "pass:$SP" --key-pass "pass:$KP" \
+            --out dist/LaWawaBby-signed.apk dist/aligned.apk
+          "$BT/apksigner" verify --verbose dist/LaWawaBby-signed.apk
+          rm -f dist/aligned.apk dist/*.idsig
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LaWawaBby-apk
+          path: dist/LaWawaBby-signed.apk

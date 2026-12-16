@@ -1,0 +1,9 @@
+build/
+build-*/
+.qtcreator/
+CMakeLists.txt.user*
+*.autosave
+*.keystore
+*.jks
+local.properties
+.DS_Store
