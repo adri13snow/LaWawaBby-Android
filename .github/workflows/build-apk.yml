@@ -25,16 +25,27 @@ jobs:
           done
           exit $missing
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Instalar Qt (escritorio + Android arm64)
+      - name: Instalar Qt de escritorio (herramientas del host)
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
           host: linux
+          target: desktop
+          cache: true
+
+      - name: Guardar ruta del Qt de escritorio
+        run: echo "QT_HOST_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+
+      - name: Instalar Qt para Android (arm64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: all_os
           target: android
           arch: android_arm64_v8a
           modules: qtmultimedia
@@ -48,8 +59,6 @@ jobs:
 
       - name: Configurar y compilar
         run: |
-          QT_HOST_PATH="$(dirname "$QT_ROOT_DIR")/gcc_64"
-          [ -d "$QT_HOST_PATH" ] || QT_HOST_PATH="$(dirname "$QT_ROOT_DIR")/linux_gcc_64"
           echo "Qt android: $QT_ROOT_DIR"
           echo "Qt host:    $QT_HOST_PATH"
           "$QT_ROOT_DIR/bin/qt-cmake" -S . -B build -G Ninja \
